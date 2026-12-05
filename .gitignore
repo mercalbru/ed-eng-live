@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+edomh_recipes.json
+last-decoded.json
