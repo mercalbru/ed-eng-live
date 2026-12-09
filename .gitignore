@@ -1,0 +1,42 @@
+__pycache__/
+*.pyc
+edomh_recipes.json
+last-decoded.json
+
+# ── Build output ────────────────────────────────────────────────────────────────
+/build/
+/dist/
+
+# ── Secrets ─────────────────────────────────────────────────────────────────────
+.env
+.env.*
+*.pem
+*.key
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pepk
+keystore.properties
+signing.properties
+credentials.json
+*.secret
+*.secrets
+
+# ── Local state ─────────────────────────────────────────────────────────────────
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# ── Editors / OS ────────────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
