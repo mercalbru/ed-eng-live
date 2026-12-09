@@ -4,6 +4,11 @@ Last updated: 20261209
 
 ---
 
+## Unreleased
+
+### Added: screenshots in the README
+- `docs/screenshots/`: the Ships and On foot tabs, the recipe cards and the Load target preview, from a made-up commander's journal.
+
 ## Released in 20261209
 
 ### Added: the Copperhead

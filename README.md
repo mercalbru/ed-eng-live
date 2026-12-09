@@ -1,11 +1,17 @@
 # ED Engineering Live
 
-A live view of Elite Dangerous engineering, on foot and for ships. It watches your journal folder and updates a page in your browser as you play. Two tabs:
+A live view of Elite Dangerous engineering, on foot and for ships. It watches your journal folder and updates a page in your browser as you play.
+
+![The Ships tab: materials still short for every build, the work left on each ship slot by slot with who can do it, and the material-trader trades that cover the gap](docs/screenshots/ships.png)
+
+One Python file, nothing to install, runs on your own computer. Two tabs:
 
 **On foot**
 - **Left:** what you're still short for the target, for all stops or one stop, plus the jobs left at each stop.
 - **Right:** components to barter away, components to barter for, and goods and data to sell. Nothing an engineer unlock still needs is offered here.
 - **Recipes (below):** one card per recipe in the target. Each card shows what one roll takes and what all the rolls still to do take, with materials you're short of in red.
+
+![The On foot tab: what the target still needs, stop by stop, beside components to barter away, components to barter for, and goods and data to sell](docs/screenshots/onfoot.png)
 
 **Ships**
 - **Left:** raw, manufactured and encoded materials still short for every ship build, or for one build. A ⚠ marks a need bigger than you can hold. Below that is the work left on each ship, slot by slot:
@@ -18,6 +24,10 @@ A live view of Elite Dangerous engineering, on foot and for ships. It watches yo
   - what no trade covers;
   - everything spare.
 - **Recipes (below):** one card per blueprint grade or experimental, per roll and for all the rolls left.
+
+![Recipe cards: what one roll takes and what every roll left takes, with shortfalls in red](docs/screenshots/recipes.png)
+
+The screenshots use a made-up commander's journal.
 
 ## Run
 
@@ -34,6 +44,8 @@ Then open http://127.0.0.1:8765.
 ## Ship builds
 
 **Load target** also takes ship builds: an EDSY or Coriolis link (long or short), an EDOMH ship link, or SLEF JSON exported by EDSY, Coriolis or EDSX.
+
+<img src="docs/screenshots/load.png" width="600" alt="Load a target: a pasted SLEF build previewed slot by slot, with a choice of which of your ships it is for">
 
 - **Which ship:** the preview asks which of your ships of that hull the build is for, or keeps it as planned for a hull you don't own yet.
 - **Several builds:** load as many as you like, one per ship. Loading another build for the same ship replaces it. **Remove** drops one.
