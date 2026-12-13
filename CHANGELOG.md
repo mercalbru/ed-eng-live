@@ -1,10 +1,10 @@
 # ED Engineering Live CHANGELOG
 
-Last updated: 20261209
+Last updated: 20261213
 
 ---
 
-## Unreleased
+## Released in 20261213
 
 ### Fixed: on-foot holdings counted mission items and missed the backpack
 - Items a mission hands you for that mission (an Ionised Gas to sabotage with, a Micro Supercapacitor pulled from wreckage) were counted as yours, so they could be offered to barter away or sell, and once the mission took them back the target came up short. They are left out.
