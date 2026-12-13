@@ -8,6 +8,7 @@ One Python file, nothing to install, runs on your own computer. Two tabs:
 
 **On foot**
 - **Left:** what you're still short for the target, for all stops or one stop, plus the jobs left at each stop.
+- **What you hold:** the ship locker (`ShipLocker.json`) and the backpack, kept from the journal's `Backpack` and `BackpackChange`. Items a mission gave you for that mission are left out: they aren't yours to barter, sell or spend.
 - **Right:** components to barter away, components to barter for, and goods and data to sell. Nothing an engineer unlock still needs is offered here.
 - **Recipes (below):** one card per recipe in the target. Each card shows what one roll takes and what all the rolls still to do take, with materials you're short of in red.
 
@@ -26,6 +27,8 @@ One Python file, nothing to install, runs on your own computer. Two tabs:
 - **Recipes (below):** one card per blueprint grade or experimental, per roll and for all the rolls left.
 
 ![Recipe cards: what one roll takes and what every roll left takes, with shortfalls in red](docs/screenshots/recipes.png)
+
+Every table puts **Kind** first and sorts by kind, then name. Click a column's heading to sort by it, and again to reverse; the choice is kept in the browser. Rows alternate in shade.
 
 The screenshots use a made-up commander's journal.
 
@@ -50,7 +53,7 @@ Then open http://127.0.0.1:8765.
 - **Which ship:** the preview asks which of your ships of that hull the build is for, or keeps it as planned for a hull you don't own yet.
 - **Several builds:** load as many as you like, one per ship. Loading another build for the same ship replaces it. **Remove** drops one.
 - **Your ships:** the last `Loadout` the journal shows for each ship, kept current with every engineering craft on the ship you're flying. Stored modules come from the last `StoredModules`, so a module waiting in storage counts as "from storage", not as a buy.
-- **Rolls:** a grade takes as many rolls as its number (G1 one, G5 five), and a grade already partly rolled takes only what's left.
+- **Rolls:** a roll moves a grade 1 / (grade + 5 − rank) of the way, the rank being yours with the engineer who would do it: at rank 5 a grade takes as many rolls as its number (G1 one, G5 five), and each rank below that adds one. A grade already partly rolled takes only what's left. With no engineer unlocked for it, the grade's own rank is assumed (five rolls).
 - **Ship materials:** there's no snapshot file for these, so they're rebuilt from the last `Materials` event plus every collect, discard, trade, craft, synthesis, tech broker unlock, mission reward and engineer contribution since.
 - **Who:** the engineers who work that module type to the grade needed. The one you're furthest along with comes first (unlocked, then rank), then the rest. Experimentals are applied in person.
 - **Traders:** a trader's kind is known once you've traded there. Until then it's inferred from the station's economy and marked "by economy".

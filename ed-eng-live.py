@@ -90,7 +90,10 @@ GEAR_EVENTS = (
     "Materials", "MaterialCollected", "MaterialDiscarded", "MaterialTrade", "EngineerCraft", "Synthesis",
     "TechnologyBroker", "EngineerContribution", "MissionCompleted", "ScientificResearch", "Loadout",
     "StoredModules", "ShipyardSwap", "LoadGame", "ShipyardSell", "SellShipOnRebuy",
+    "ShipLocker", "Backpack", "BackpackChange",
 )
+#: On-foot inventory categories and the kind each holds.
+INV_KINDS = {"Items": "goods", "Components": "component", "Data": "data", "Consumables": "consumable"}
 EVENT_MARKERS = tuple('"event":"%s"' % e for e in GEAR_EVENTS)
 DONE_PROGRESS = ("Invited", "Acquainted", "Unlocked")
 # Progress that settles an EDOMH unlock step, by the state it waits for.
@@ -1696,11 +1699,19 @@ KIND_LABEL = dict(KINDS)
 CAPS = {1: 300, 2: 250, 3: 200, 4: 150, 5: 100}
 
 
-def rolls_for(grade: int, fraction: float = 1.0) -> int:
+def roll_steps(grade: int, rank: int = 5) -> int:
+    """Rolls a whole grade takes with an engineer at ``rank``: each roll
+    moves it 1 / (grade + 5 - rank), so at rank 5 G1 takes one and G5 five,
+    and at the grade's own rank every grade takes five."""
+    rank = max(grade, min(5, int(rank or 0)))
+    return grade + 5 - rank
+
+
+def rolls_for(grade: int, fraction: float = 1.0, rank: int = 5) -> int:
     """Rolls to take ``grade`` from nothing to ``fraction`` complete."""
     if grade <= 0 or fraction <= 0:
         return 0
-    return max(1, math.ceil(grade * min(1.0, fraction) - 1e-9))
+    return max(1, math.ceil(roll_steps(grade, rank) * min(1.0, fraction) - 1e-9))
 
 
 def _eng(m: Optional[dict]) -> dict:
@@ -1766,9 +1777,12 @@ def _stored_match(item: str, want_bp: str, stored: list, used: set) -> Optional[
     return best[1]
 
 
-def delta(current: list, target: dict, stored: Optional[list] = None) -> list[Step]:
+def delta(current: list, target: dict, stored: Optional[list] = None,
+          rank_of: Optional[Callable[[str, int], int]] = None) -> list[Step]:
     """The work left, slot by slot, in the target's order; slots already as
-    planned are left out."""
+    planned are left out. ``rank_of(item, grade)`` is the rank of the
+    engineer who would roll it (5 when not given)."""
+    rank_of = rank_of or (lambda _item, _grade: 5)
     cur = _index(current)
     used: set = set()
     steps: list[Step] = []
@@ -1800,13 +1814,14 @@ def delta(current: list, target: dict, stored: Optional[list] = None) -> list[St
             for g in range(1, lt + 1):
                 if g < lb:
                     continue
+                rank = rank_of(titem, g)
                 if g == lb:
                     goal = qt if g == lt else 1.0
                     if qb + 1e-6 < goal:
-                        r = max(1, math.ceil(g * (goal - qb) - 1e-9))
+                        r = max(1, math.ceil(roll_steps(g, rank) * (goal - qb) - 1e-9))
                         step.grades.append((g, r))
                     continue
-                step.grades.append((g, rolls_for(g, qt if g == lt else 1.0)))
+                step.grades.append((g, rolls_for(g, qt if g == lt else 1.0, rank)))
         if _fx(te) and _fx(te) != _fx(base):
             step.effect = str(te.get("ExperimentalEffect"))
         if not step.idle:
@@ -2302,6 +2317,15 @@ class ShipMixin:
                                 PROGRESS_RANK.get(w["progress"], 0), w["max"]), reverse=True)
         return out
 
+    def _rank_for(self, item, grade):
+        """The rank of the engineer who would roll ``grade`` on ``item``: the
+        first _who() offers, at the grade's own rank where none is unlocked."""
+        who = self._who(item, grade)
+        best = who[0] if who else None
+        if not best or best["progress"] != "Unlocked":
+            return grade
+        return max(grade, min(5, best["rank"] or grade))
+
     # ---------- the view
     def _ship_view(self):
         db = ship_db()
@@ -2310,7 +2334,8 @@ class ShipMixin:
             sid = t.get("ship_id")
             ship = self.fleet.get(sid) if sid is not None else None
             current = from_loadout({"Ship": ship["type"], "Modules": ship["modules"]})["modules"] if ship else []
-            steps = delta(fitted_only(current), {"modules": fitted_only(t["build"].get("modules"))}, self.stored)
+            steps = delta(fitted_only(current), {"modules": fitted_only(t["build"].get("modules"))}, self.stored,
+                          self._rank_for)
             steps.sort(key=lambda s: slot_order(s.slot))
             needs, unknown = step_materials(steps, db)
             hull = db.ship(t["build"].get("ship") or "")
@@ -2423,6 +2448,9 @@ class Tracker(ShipMixin):
         self.where = {}
         self.last_event = None
         self.inventory = {}     # norm name -> {name, kind, count}
+        self.locker = None      # the last ShipLocker the journal carried in full
+        self.backpack = []      # [(category, entry)] as the journal last left it
+        self.backpack_file = False   # the last Backpack event left its contents to Backpack.json
         self.unknown_mods = set()
         if hasattr(self, "ship_targets"):
             targets = self.ship_targets
@@ -2749,6 +2777,19 @@ class Tracker(ShipMixin):
             for x in e.get("Engineers") or [e]:
                 if x.get("Engineer") and x.get("Progress"):
                     self.eng[x["Engineer"]] = x["Progress"]
+        elif ev == "ShipLocker":
+            if any(c in e for c in INV_KINDS):
+                self.locker = [(c, x) for c in INV_KINDS for x in e.get(c) or []]
+                self._inv_dirty = True
+        elif ev == "Backpack":
+            if any(c in e for c in INV_KINDS):
+                self.backpack = [(c, x) for c in INV_KINDS for x in e.get(c) or []]
+                self.backpack_file = False
+            else:
+                self.backpack_file = True
+            self._inv_dirty = True
+        elif ev == "BackpackChange":
+            self._backpack_change(e)
         elif ev == "Docked":
             self.where = {"system": e.get("StarSystem"), "station": e.get("StationName"), "docked": True}
         elif ev == "Undocked":
@@ -2756,6 +2797,23 @@ class Tracker(ShipMixin):
         elif ev in ("Location", "FSDJump", "CarrierJump"):
             self.where = {"system": e.get("StarSystem"), "station": e.get("StationName") if e.get("Docked") else None,
                           "docked": bool(e.get("Docked"))}
+
+    def _backpack_change(self, e):
+        """Added and Removed, applied to the backpack the journal last gave."""
+        cat_of = {"Item": "Items", "Component": "Components", "Data": "Data", "Consumable": "Consumables"}
+        pack = {}
+        for c, x in self.backpack:
+            k = (c, norm(x.get("Name")), x.get("MissionID"))
+            pack[k] = dict(x, Count=int(x.get("Count", 0)))
+        for sign, lst in ((1, e.get("Added")), (-1, e.get("Removed"))):
+            for x in lst or []:
+                c = cat_of.get(str(x.get("Type") or ""), "Items")
+                k = (c, norm(x.get("Name")), x.get("MissionID"))
+                rec = pack.setdefault(k, {"Name": x.get("Name"), "Name_Localised": x.get("Name_Localised"),
+                                          "MissionID": x.get("MissionID"), "Count": 0})
+                rec["Count"] = max(0, rec["Count"] + sign * int(x.get("Count", 0)))
+        self.backpack = [(k[0], v) for k, v in pack.items() if v["Count"] > 0]
+        self._inv_dirty = True
 
     def _weapon_seen(self, m):
         mid = m.get("SuitModuleID")
@@ -2797,36 +2855,49 @@ class Tracker(ShipMixin):
         return changed
 
     def _read_inventory(self):
-        changed = False
+        """What is held on foot: the ship locker and the backpack. The locker
+        comes from ShipLocker.json, else the journal; the backpack from the
+        journal (Backpack, then BackpackChange), else Backpack.json where the
+        game left it there. Mission items are the mission's, not yours."""
+        changed = bool(getattr(self, "_inv_dirty", False))
+        self._inv_dirty = False
         for fn in ("ShipLocker.json", "Backpack.json"):
             p = os.path.join(self.logs, fn)
             try:
                 mt = os.stat(p).st_mtime_ns
             except OSError:
-                continue
+                mt = None
             if self.json_mtimes.get(fn) != mt:
                 self.json_mtimes[fn] = mt
                 changed = True
         if not changed:
             return False
-        inv = {}
-        kinds = {"Items": "goods", "Components": "component", "Data": "data", "Consumables": "consumable"}
-        plan_names = {norm(k): k for k in self.recipes.get("kinds", {})}
-        plan_names.update({norm(k): k for k in self.plan.get("kinds", {})})
-        for fn in ("ShipLocker.json", "Backpack.json"):
+
+        def from_file(fn):
             try:
                 with open(os.path.join(self.logs, fn), encoding="utf-8") as f:
                     d = json.load(f)
             except (OSError, ValueError):
+                return None
+            if not any(c in d for c in INV_KINDS):
+                return None
+            return [(c, x) for c in INV_KINDS for x in d.get(c) or []]
+
+        locker = from_file("ShipLocker.json")
+        if locker is None:
+            locker = self.locker or []
+        pack = (from_file("Backpack.json") or []) if self.backpack_file else self.backpack
+        inv = {}
+        plan_names = {norm(k): k for k in self.recipes.get("kinds", {})}
+        plan_names.update({norm(k): k for k in self.plan.get("kinds", {})})
+        for cat, x in list(locker) + list(pack):
+            if x.get("MissionID"):
                 continue
-            for cat, kind in kinds.items():
-                for x in d.get(cat) or []:
-                    key = norm(x.get("Name"))
-                    loc = x.get("Name_Localised")
-                    name = plan_names.get(norm(loc)) or plan_names.get(key) or loc or x.get("Name", "").title()
-                    k2 = norm(name)
-                    rec = inv.setdefault(k2, {"name": name, "kind": kind, "count": 0})
-                    rec["count"] += int(x.get("Count", 0))
+            key = norm(x.get("Name"))
+            loc = x.get("Name_Localised")
+            name = plan_names.get(norm(loc)) or plan_names.get(key) or loc or str(x.get("Name", "")).title()
+            rec = inv.setdefault(norm(name), {"name": name, "kind": INV_KINDS[cat], "count": 0})
+            rec["count"] += int(x.get("Count", 0))
         self.inventory = inv
         return True
 
@@ -3175,7 +3246,9 @@ h2 b{color:var(--text)}
 .chip.on{background:var(--acc);color:#111;border-color:var(--acc)}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 th,td{padding:3px 6px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
-th{color:var(--dim);font-weight:500;font-size:12px}td.n,th.n{text-align:right}
+th{color:var(--dim);font-weight:500;font-size:12px;cursor:pointer;user-select:none}td.n,th.n{text-align:right}
+th[data-dir]:not([data-dir=""])::after{content:" " attr(data-dir);color:var(--acc)}
+tbody tr:nth-child(even) td{background:rgba(255,255,255,.035)}
 td.mat{white-space:normal}
 .short{color:var(--bad);font-weight:600}.ok{color:var(--good)}
 .k{font-size:11px;padding:1px 6px;border-radius:9px;border:1px solid}
@@ -3251,18 +3324,18 @@ label.tg{font-size:12px;color:var(--dim);cursor:pointer}
  <h2><b>Still short</b><label class="tg"><input type="checkbox" id="covered"> show covered</label></h2>
  <div class="chips" id="stops"></div>
  <div class="tot" id="tot"></div>
- <table><thead><tr><th>Material</th><th>Kind</th><th class="n">Have</th><th class="n">Need</th><th class="n">Short</th></tr></thead><tbody id="short"></tbody></table>
+ <table><thead><tr><th data-k="kind">Kind</th><th data-k="name">Material</th><th class="n">Have</th><th class="n">Need</th><th class="n">Short</th></tr></thead><tbody id="short"></tbody></table>
  <div class="sub"><h2><b>Jobs</b><span id="jobcount"></span></h2><div class="jobs" id="jobs"></div>
  <p class="note">Ticks happen by themselves when the journal shows the mod, class or unlock. Tick by hand for anything it hasn't caught yet; a mod shows up in the journal once that item appears in a loadout.</p>
  <div id="warn"></div></div>
 </section>
 <section id="right">
  <h2><b>Barter away</b><span>components the target doesn't need</span></h2>
- <table><thead><tr><th>Component</th><th class="n">Have</th><th class="n">Target</th><th class="n">Spare</th></tr></thead><tbody id="away"></tbody></table>
+ <table><thead><tr><th data-k="kind">Kind</th><th data-k="name">Component</th><th class="n">Have</th><th class="n">Target</th><th class="n">Spare</th></tr></thead><tbody id="away"></tbody></table>
  <div class="sub"><h2><b>Barter for</b><span>components you're short (whole target)</span></h2>
- <table><thead><tr><th>Component</th><th class="n">Have</th><th class="n">Need</th><th class="n">Short</th></tr></thead><tbody id="for"></tbody></table></div>
+ <table><thead><tr><th data-k="kind">Kind</th><th data-k="name">Component</th><th class="n">Have</th><th class="n">Need</th><th class="n">Short</th></tr></thead><tbody id="for"></tbody></table></div>
  <div class="sub"><h2><b>Sell</b><span>goods and data the target doesn't need</span></h2>
- <table><thead><tr><th>Item</th><th>Kind</th><th class="n">Have</th><th class="n">Target</th><th class="n">Spare</th></tr></thead><tbody id="sell"></tbody></table>
+ <table><thead><tr><th data-k="kind">Kind</th><th data-k="name">Item</th><th class="n">Have</th><th class="n">Target</th><th class="n">Spare</th></tr></thead><tbody id="sell"></tbody></table>
  <p class="note">Bartenders barter components only; goods and data sell for credits (illegal items only in Anarchy systems). Goods and data you're short come from settlements and missions.</p></div>
 </section>
 </main>
@@ -3276,17 +3349,17 @@ label.tg{font-size:12px;color:var(--dim);cursor:pointer}
  <h2><b>Still short</b><label class="tg"><input type="checkbox" id="scovered"> show covered</label></h2>
  <div class="chips" id="schips"></div>
  <div class="tot" id="stot"></div>
- <table><thead><tr><th>Material</th><th>Kind</th><th class="n">G</th><th class="n">Have</th><th class="n">Need</th><th class="n">Short</th></tr></thead><tbody id="sshort"></tbody></table>
+ <table><thead><tr><th data-k="kind">Kind</th><th data-k="name">Material</th><th class="n">G</th><th class="n">Have</th><th class="n">Need</th><th class="n">Short</th></tr></thead><tbody id="sshort"></tbody></table>
  <div class="sub"><h2><b>Work left</b><span id="sjobcount"></span></h2><div id="sjobs"></div>
- <p class="note">Rolls per grade: G1 one, G5 five. Work drops off as the journal's Loadout shows it done. "who": the engineer furthest along who works that module to the grade, then others; experimentals are applied in person.</p></div>
+ <p class="note">Rolls per grade at the engineer's rank: at rank 5 G1 takes one and G5 five; each rank below that adds one. Work drops off as the journal's Loadout shows it done. "who": the engineer furthest along who works that module to the grade, then others; experimentals are applied in person.</p></div>
 </section>
 <section>
  <h2><b>Material trader</b><span>trades that cover what every build is short of</span></h2>
  <div id="strades"></div>
  <div class="sub"><h2><b>Still to collect</b><span>what no trade covers</span></h2>
- <table><thead><tr><th>Material</th><th>Kind</th><th class="n">Short</th></tr></thead><tbody id="sleft"></tbody></table></div>
+ <table><thead><tr><th data-k="kind">Kind</th><th data-k="name">Material</th><th class="n">Short</th></tr></thead><tbody id="sleft"></tbody></table></div>
  <div class="sub"><h2><b>Spare</b><span>held beyond every build</span></h2>
- <table><thead><tr><th>Material</th><th>Kind</th><th class="n">G</th><th class="n">Have</th><th class="n">Builds</th><th class="n">Spare</th></tr></thead><tbody id="sspare"></tbody></table></div>
+ <table><thead><tr><th data-k="kind">Kind</th><th data-k="name">Material</th><th class="n">G</th><th class="n">Have</th><th class="n">Builds</th><th class="n">Spare</th></tr></thead><tbody id="sspare"></tbody></table></div>
 </section>
 </main>
 <details id="sbook" class="book" open><summary><h2><b>Recipes</b><span id="sbookcount"></span></h2></summary>
@@ -3300,6 +3373,26 @@ function localStorageSet(k,v){try{localStorage.setItem(k,v)}catch(e){}}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const kind=k=>`<span class="k ${esc(k)}">${esc(k)}</span>`;
+const KS={raw:0,mfc:1,enc:2,component:3,goods:4,data:5,consumable:6};
+const kcell=(k,shown)=>`<td data-s="${KS[k]??9}">${k?kind(shown||k):''}</td>`;
+let SORT={};try{SORT=JSON.parse(localStorageGet('sort')||'{}')||{}}catch(e){SORT={}}
+function cellKey(td){if(!td)return '';if(td.dataset.s!==undefined)return +td.dataset.s;
+ const t=td.textContent.trim();if(t==='✓')return 0;const m=t.replace(/,/g,'').match(/^-?\d+(\.\d+)?/);return m?+m[0]:t.toLowerCase()}
+function cmpKey(a,b){return (typeof a==='number'&&typeof b==='number')?a-b:String(a).localeCompare(String(b))}
+function tableKey(tb){const t=tb.closest('table');return tb.id||(t&&t.dataset.t)||''}
+function applySort(tb){
+ const ths=[...tb.closest('table').querySelectorAll('thead th')];const id=tableKey(tb),st=SORT[id];
+ ths.forEach((t,i)=>t.dataset.dir=st&&st.c===i?(st.d>0?'▲':'▼'):'');
+ const rows=[...tb.rows];if(rows.length<2||rows.some(r=>r.cells.length===1))return;
+ const ki=ths.findIndex(t=>t.dataset.k==='kind'),ni=ths.findIndex(t=>t.dataset.k==='name');
+ const order=(st?[[st.c,st.d]]:[]).concat([[ki,1],[ni,1]].filter(([c])=>c>=0));
+ rows.sort((a,b)=>{for(const [c,d] of order){const x=cmpKey(cellKey(a.cells[c]),cellKey(b.cells[c]));if(x)return x*d}return 0});
+ rows.forEach(r=>tb.appendChild(r))}
+function sortTables(root){(root||document).querySelectorAll('table tbody').forEach(tb=>{
+ const ths=[...tb.closest('table').querySelectorAll('thead th')];
+ ths.forEach((th,i)=>th.onclick=()=>{const id=tableKey(tb),cur=SORT[id];SORT[id]={c:i,d:cur&&cur.c===i?-cur.d:1};
+  localStorageSet('sort',JSON.stringify(SORT));document.querySelectorAll('table tbody').forEach(o=>{if(tableKey(o)===id)applySort(o)})});
+ applySort(tb)})}
 $('covered').checked=localStorageGet('covered')==='1';
 $('covered').onchange=()=>{localStorageSet('covered',$('covered').checked?'1':'0');render()};
 function render(){
@@ -3316,7 +3409,7 @@ function render(){
  const rows=S.rows.map(r=>{const n=stop==='all'?r.need:(r.per[stop]||0);return {...r,n,s:Math.max(0,n-r.have)}}).filter(r=>r.n>0&&($('covered').checked||r.s>0));
  rows.sort((a,b)=>b.s-a.s||a.material.localeCompare(b.material));
  if(none){$('short').innerHTML='<tr><td colspan="5"><div class="empty"><b>No target loaded.</b><br>Choose <b>Load target</b> and paste an EDOMH link, or open a plan file.<br>Until then, only engineer unlock steps count.</div></td></tr>'}
- else $('short').innerHTML=rows.map(r=>`<tr><td class="mat">${esc(r.material)}</td><td>${kind(r.kind)}</td><td class="n">${r.have}</td><td class="n">${r.n}</td><td class="n ${r.s?'short':'ok'}">${r.s||'✓'}</td></tr>`).join('')||'<tr><td colspan="5" class="ok">Nothing short here.</td></tr>';
+ else $('short').innerHTML=rows.map(r=>`<tr>${kcell(r.kind)}<td class="mat">${esc(r.material)}</td><td class="n">${r.have}</td><td class="n">${r.n}</td><td class="n ${r.s?'short':'ok'}">${r.s||'✓'}</td></tr>`).join('')||'<tr><td colspan="5" class="ok">Nothing short here.</td></tr>';
  const t={data:0,goods:0,component:0};S.rows.forEach(r=>{const n=stop==='all'?r.need:(r.per[stop]||0);const s=Math.max(0,n-r.have);const k=t[r.kind]!==undefined?r.kind:'data';t[k]+=s});
  $('tot').innerHTML=`<span>data short <b class="${t.data?'short':'ok'}">${t.data}</b></span><span>goods short <b class="${t.goods?'short':'ok'}">${t.goods}</b></span><span>components short <b class="${t.component?'short':'ok'}">${t.component}</b></span>`;
  $('target').innerHTML=imp?`Target: <b>${esc(imp.name)}</b> <span style="opacity:.7">(EDOMH${imp.type==='export'?' export':''}, ${esc(imp.imported||'')})</span>`:pl.loaded?`Target: <b>plan</b> <span style="opacity:.7">(${esc(pl.name)})</span>`:'Target: <b>none</b>';
@@ -3348,19 +3441,21 @@ function render(){
  document.querySelectorAll('.jobs .adj').forEach(b=>b.onclick=()=>post('/adjust',{recipe:b.dataset.r,delta:+b.dataset.d}));
  $('warn').innerHTML=(S.warnings||[]).map(w=>`<p class="warn">⚠ ${esc(w)}</p>`).join('');
  const shortSet=new Set(S.rows.filter(r=>r.need>r.have).map(r=>r.material));
+ const kindOf={};S.rows.forEach(r=>kindOf[r.material]=r.kind);S.spare.forEach(r=>{kindOf[r.material]=kindOf[r.material]||r.kind});
  const bk=(S.recipes||[]).filter(b=>stop==='all'||b.stop===stop);
  const bl=bk.reduce((a,b)=>a+b.left,0),bq=bk.reduce((a,b)=>a+b.qty,0);
  $('bookcount').textContent=bk.length?`${bk.length} recipes · ${bl} of ${bq} rolls left`:'';
  $('cards').innerHTML=bk.map(b=>{const m=Object.entries(b.per);
   return `<div class="card ${b.left?'':'done'}"><h4>${esc(b.label)}<span>${b.left} of ${b.qty} left</span></h4><div class="sub2">${esc(b.stop)}${b.engineer?' · '+esc(b.engineer):''}</div>
-  <table><thead><tr><th>Material</th><th class="n">Per roll</th><th class="n">× ${b.left} left</th></tr></thead><tbody>${m.map(([k,v])=>`<tr><td class="mat ${b.left&&shortSet.has(k)?'short':''}">${esc(k)}</td><td class="n">${v}</td><td class="n">${v*b.left}</td></tr>`).join('')}
-  <tr><td class="n" style="color:var(--dim)">total</td><td class="n">${m.reduce((a,[,v])=>a+v,0)}</td><td class="n">${m.reduce((a,[,v])=>a+v*b.left,0)}</td></tr></tbody></table></div>`}).join('')||'<p class="note">No recipes in the target.</p>';
+  <table data-t="cards"><thead><tr><th data-k="kind">Kind</th><th data-k="name">Material</th><th class="n">Per roll</th><th class="n">× ${b.left} left</th></tr></thead><tbody>${m.map(([k,v])=>`<tr>${kcell(kindOf[k])}<td class="mat ${b.left&&shortSet.has(k)?'short':''}">${esc(k)}</td><td class="n">${v}</td><td class="n">${v*b.left}</td></tr>`).join('')}
+  </tbody><tfoot><tr><td></td><td class="n" style="color:var(--dim)">total</td><td class="n">${m.reduce((a,[,v])=>a+v,0)}</td><td class="n">${m.reduce((a,[,v])=>a+v*b.left,0)}</td></tr></tfoot></table></div>`}).join('')||'<p class="note">No recipes in the target.</p>';
  const sp=S.spare.slice().sort((a,b)=>b.spare-a.spare);
- $('away').innerHTML=sp.filter(r=>r.kind==='component').map(r=>`<tr><td class="mat">${esc(r.material)}</td><td class="n">${r.have}</td><td class="n">${r.need}</td><td class="n ok">${r.spare}</td></tr>`).join('')||'<tr><td colspan="4">None.</td></tr>';
+ $('away').innerHTML=sp.filter(r=>r.kind==='component').map(r=>`<tr>${kcell(r.kind)}<td class="mat">${esc(r.material)}</td><td class="n">${r.have}</td><td class="n">${r.need}</td><td class="n ok">${r.spare}</td></tr>`).join('')||'<tr><td colspan="5">None.</td></tr>';
  const bf=S.rows.filter(r=>r.kind==='component'&&r.need>r.have).sort((a,b)=>(b.need-b.have)-(a.need-a.have));
- $('for').innerHTML=bf.map(r=>`<tr><td class="mat">${esc(r.material)}</td><td class="n">${r.have}</td><td class="n">${r.need}</td><td class="n short">${r.need-r.have}</td></tr>`).join('')||'<tr><td colspan="4" class="ok">Nothing.</td></tr>';
+ $('for').innerHTML=bf.map(r=>`<tr>${kcell(r.kind)}<td class="mat">${esc(r.material)}</td><td class="n">${r.have}</td><td class="n">${r.need}</td><td class="n short">${r.need-r.have}</td></tr>`).join('')||'<tr><td colspan="5" class="ok">Nothing.</td></tr>';
  renderShips();
- $('sell').innerHTML=sp.filter(r=>r.kind==='data'||r.kind==='goods').sort((a,b)=>a.kind.localeCompare(b.kind)||b.spare-a.spare).map(r=>`<tr><td class="mat">${esc(r.material)}</td><td>${kind(r.kind)}</td><td class="n">${r.have}</td><td class="n">${r.need}</td><td class="n ok">${r.spare}</td></tr>`).join('')||'<tr><td colspan="5">None.</td></tr>';
+ $('sell').innerHTML=sp.filter(r=>r.kind==='data'||r.kind==='goods').sort((a,b)=>a.kind.localeCompare(b.kind)||b.spare-a.spare).map(r=>`<tr>${kcell(r.kind)}<td class="mat">${esc(r.material)}</td><td class="n">${r.have}</td><td class="n">${r.need}</td><td class="n ok">${r.spare}</td></tr>`).join('')||'<tr><td colspan="5">None.</td></tr>';
+ sortTables($('v-onfoot'));
 }
 let view=localStorageGet('view')||'onfoot', schip='all';
 function setView(v){view=v;localStorageSet('view',v);document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('on',t.dataset.v===v));
@@ -3381,7 +3476,7 @@ function renderShips(){
  const rows=V.rows.map(r=>{const n=schip==='all'?r.need:(r.per[schip]||0);return {...r,n,s:Math.max(0,n-r.have)}}).filter(r=>r.n>0&&($('scovered').checked||r.s>0));
  rows.sort((a,b)=>b.s-a.s||a.material.localeCompare(b.material));
  if(!T.length)$('sshort').innerHTML='<tr><td colspan="6"><div class="empty"><b>No ship builds loaded.</b><br>Choose <b>Load target</b> and paste an EDSY, Coriolis or EDOMH ship link, or SLEF.<br>Each build is set against a ship you own, or kept as planned.</div></td></tr>';
- else $('sshort').innerHTML=rows.map(r=>`<tr><td class="mat">${esc(r.material)}</td><td>${kind(KL[r.kind]||r.kind)}</td><td class="n">${r.grade}</td><td class="n">${r.have}</td><td class="n ${r.n>r.cap?'over':''}" title="${r.n>r.cap?'more than the '+r.cap+' you can hold: gather in batches':''}">${r.n}${r.n>r.cap?' ⚠':''}</td><td class="n ${r.s?'short':'ok'}">${r.s||'✓'}</td></tr>`).join('')||'<tr><td colspan="6" class="ok">Nothing short here.</td></tr>';
+ else $('sshort').innerHTML=rows.map(r=>`<tr>${kcell(r.kind,KL[r.kind]||r.kind)}<td class="mat">${esc(r.material)}</td><td class="n">${r.grade}</td><td class="n">${r.have}</td><td class="n ${r.n>r.cap?'over':''}" title="${r.n>r.cap?'more than the '+r.cap+' you can hold: gather in batches':''}">${r.n}${r.n>r.cap?' ⚠':''}</td><td class="n ${r.s?'short':'ok'}">${r.s||'✓'}</td></tr>`).join('')||'<tr><td colspan="6" class="ok">Nothing short here.</td></tr>';
  const t={raw:0,mfc:0,enc:0};V.rows.forEach(r=>{const n=schip==='all'?r.need:(r.per[schip]||0);t[r.kind]=(t[r.kind]||0)+Math.max(0,n-r.have)});
  $('stot').innerHTML=`<span>raw short <b class="${t.raw?'short':'ok'}">${t.raw}</b></span><span>manufactured short <b class="${t.mfc?'short':'ok'}">${t.mfc}</b></span><span>encoded short <b class="${t.enc?'short':'ok'}">${t.enc}</b></span>`;
  const shown=T.filter(x=>schip==='all'||x.key===schip);
@@ -3401,14 +3496,16 @@ function renderShips(){
  const tr=V.trades||[],byk={};tr.forEach(x=>(byk[x.kind]=byk[x.kind]||[]).push(x));
  const KN={raw:'Raw',mfc:'Manufactured',enc:'Encoded'};
  $('strades').innerHTML=['raw','mfc','enc'].filter(k=>byk[k]).map(k=>`<h2 style="margin-top:10px;margin-bottom:2px"><b>${KN[k]} trader</b></h2><p class="note" style="margin:0 0 4px">${(V.traders[k]||[]).map(x=>esc(x.station)+', '+esc(x.system)+(x.ly!=null?' · '+x.ly.toFixed(0)+' ly':'')+(x.guess?' (by economy)':'')).join(' — ')||'None docked at yet.'}</p>`+byk[k].map(x=>`<div class="trd"><span>${x.give_count} ${esc(x.give_name)}</span><span>→ ${x.get_count} ${esc(x.get_name)}</span></div>`).join('')).join('')||'<p class="note">No trades needed'+(T.length?'':' (no builds loaded)')+'.</p>';
- $('sleft').innerHTML=(V.left||[]).sort((a,b)=>b.need-a.need).map(x=>`<tr><td class="mat">${esc(x.material)}</td><td>${kind(x.kind)}</td><td class="n short">${x.need}</td></tr>`).join('')||'<tr><td colspan="3" class="ok">Nothing: trades cover it.</td></tr>';
- $('sspare').innerHTML=(V.spare||[]).map(x=>`<tr><td class="mat">${esc(x.material)}</td><td>${kind(x.kind)}</td><td class="n">${x.grade}</td><td class="n">${x.have}</td><td class="n">${x.need}</td><td class="n ok">${x.spare}</td></tr>`).join('')||'<tr><td colspan="6">None.</td></tr>';
+ $('sleft').innerHTML=(V.left||[]).sort((a,b)=>b.need-a.need).map(x=>`<tr>${kcell(x.kind)}<td class="mat">${esc(x.material)}</td><td class="n short">${x.need}</td></tr>`).join('')||'<tr><td colspan="3" class="ok">Nothing: trades cover it.</td></tr>';
+ $('sspare').innerHTML=(V.spare||[]).map(x=>`<tr>${kcell(x.kind)}<td class="mat">${esc(x.material)}</td><td class="n">${x.grade}</td><td class="n">${x.have}</td><td class="n">${x.need}</td><td class="n ok">${x.spare}</td></tr>`).join('')||'<tr><td colspan="6">None.</td></tr>';
  const shortSet=new Set(V.rows.filter(r=>r.need>r.have).map(r=>r.material));
+ const kindOf={};V.rows.forEach(r=>kindOf[r.material]=r.kind);(V.spare||[]).forEach(r=>{kindOf[r.material]=kindOf[r.material]||r.kind});
  const bk=(V.recipes||[]).map(r=>({...r,left:schip==='all'?r.rolls:(r.per_target[schip]||0)})).filter(r=>r.left>0);
  $('sbookcount').textContent=bk.length?`${bk.length} recipes · ${bk.reduce((a,b)=>a+b.left,0)} rolls`:'';
  $('scards').innerHTML=bk.map(b=>{const m=Object.entries(b.per);
   return `<div class="card"><h4>${esc(b.label)}<span>${b.left} roll${b.left===1?'':'s'}</span></h4><div class="sub2">${esc(b.what||'')}</div>
-  <table><thead><tr><th>Material</th><th class="n">Per roll</th><th class="n">× ${b.left}</th></tr></thead><tbody>${m.map(([k,v])=>`<tr><td class="mat ${shortSet.has(k)?'short':''}">${esc(k)}</td><td class="n">${v}</td><td class="n">${v*b.left}</td></tr>`).join('')}</tbody></table></div>`}).join('')||'<p class="note">No recipes.</p>';
+  <table data-t="scards"><thead><tr><th data-k="kind">Kind</th><th data-k="name">Material</th><th class="n">Per roll</th><th class="n">× ${b.left}</th></tr></thead><tbody>${m.map(([k,v])=>`<tr>${kcell(kindOf[k],KL[kindOf[k]]||kindOf[k])}<td class="mat ${shortSet.has(k)?'short':''}">${esc(k)}</td><td class="n">${v}</td><td class="n">${v*b.left}</td></tr>`).join('')}</tbody></table></div>`}).join('')||'<p class="note">No recipes.</p>';
+ sortTables($('v-ships'));
 }
 function post(u,b){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>r.json().catch(()=>({})))}
 const M=$('modal'), LM=$('logsmodal');
@@ -3434,8 +3531,9 @@ $('imppreview').onclick=async()=>{$('imperr').textContent='';$('impprev').innerH
  if(r.error){$('impprev').innerHTML='';$('imperr').textContent=r.error;return}
  const unk=r.items.filter(i=>!i.known).length;
  const unit={export:['materials','units'],plan:['items','mods'],wishlist:['recipes','rolls'],ship:['slots','modules']}[r.type];
- $('impprev').innerHTML=`<p class="note"><b>${esc(r.name)}</b>: ${r.items.length} ${unit[0]}, ${r.items.reduce((a,i)=>a+i.qty,0)} ${unit[1]}${unk?` · <span class="short">${unk} unknown</span>`:''}</p><table><thead><tr><th>${{export:'Material',plan:'Item',wishlist:'Recipe',ship:'Slot'}[r.type]}</th><th class="n">Qty</th></tr></thead><tbody>${r.items.map(i=>`<tr><td class="mat ${i.known?'':'short'}">${esc(i.label)}</td><td class="n">${i.qty}</td></tr>`).join('')}</tbody></table>`+(r.loadout_items?`<p class="note" style="margin-top:10px"><b>From the loadout:</b><br>${r.loadout_items.map(esc).join('<br>')}</p>`:'')
+ $('impprev').innerHTML=`<p class="note"><b>${esc(r.name)}</b>: ${r.items.length} ${unit[0]}, ${r.items.reduce((a,i)=>a+i.qty,0)} ${unit[1]}${unk?` · <span class="short">${unk} unknown</span>`:''}</p><table data-t="impprev"><thead><tr><th data-k="name">${{export:'Material',plan:'Item',wishlist:'Recipe',ship:'Slot'}[r.type]}</th><th class="n">Qty</th></tr></thead><tbody>${r.items.map(i=>`<tr><td class="mat ${i.known?'':'short'}">${esc(i.label)}</td><td class="n">${i.qty}</td></tr>`).join('')}</tbody></table>`+(r.loadout_items?`<p class="note" style="margin-top:10px"><b>From the loadout:</b><br>${r.loadout_items.map(esc).join('<br>')}</p>`:'')
   +(r.type==='ship'?`<p class="note" style="margin-top:10px"><b>${esc(r.hull)}</b> build. Set it against: <select id="impship">${r.ships.map(o=>`<option value="${o.id}">${esc(o.label)}</option>`).join('')}<option value="plan">Planned (not owned yet)</option></select></p>`+(r.warnings&&r.warnings.length?`<p class="warn">${r.warnings.map(esc).join('<br>')}</p>`:''):'');
+ sortTables($('impprev'));
  if(r.type==='ship'){const n=$('impprev').querySelector('.note b');}
  $('impgo').disabled=false};
 $('impgo').onclick=async()=>{const sel=$('impship');const r=await post('/import/commit',{text:$('imptext').value,ship_id:sel?sel.value:null});
